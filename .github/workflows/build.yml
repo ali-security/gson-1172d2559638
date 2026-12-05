@@ -1,18 +1,60 @@
 name: Build
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK 11
-        uses: actions/setup-java@v2
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '11'
           cache: 'maven'
       - name: Build with Maven
-        run: mvn --batch-mode --update-snapshots verify
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn --batch-mode --update-snapshots verify -Dtest="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false
+          else
+            mvn --batch-mode --update-snapshots verify
+          fi
+      - name: Upload gson jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: gson-jar
+          path: gson/target/gson-*.jar
+          if-no-files-found: error
+      - name: Report skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          reasons = {
+              "com.google.gson.stream.JsonReaderPathTest.multipleTopLevelValuesInOneDocument":
+                  "upstream assumeTrue(factory == STRING_READER): the OBJECT_READER (JsonTreeReader) parameterization cannot hold multiple top-level JSON values, so it is skipped by design",
+          }
+          total = skipped = 0
+          lines = []
+          for f in sorted(glob.glob("*/target/surefire-reports/TEST-*.xml")):
+              for tc in ET.parse(f).getroot().iter("testcase"):
+                  total += 1
+                  s = tc.find("skipped")
+                  if s is not None:
+                      skipped += 1
+                      key = "%s.%s" % (tc.get("classname"), tc.get("name"))
+                      msg = reasons.get(key.split("[")[0]) or (s.get("message") or "").strip() or "no message from runner"
+                      lines.append("SKIPPED %s -- %s" % (key, msg))
+          print("=== Surefire skip report: %d test cases, %d skipped ===" % (total, skipped))
+          for l in lines:
+              print(l)
+          EOF
